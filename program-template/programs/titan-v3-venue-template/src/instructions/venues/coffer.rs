@@ -1,20 +1,24 @@
 use anchor_lang::{prelude::*, solana_program::instruction::Instruction};
 
-/// Coffer / Cube DEX Coffer program (mainnet).
+/// Coffer program (mainnet, contract release v6.1).
 pub const PROGRAM_ID: Pubkey = pubkey!("8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu");
 
 /// `sha256("global:swap")[..8]`.
 const SWAP_DISCRIMINATOR: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200];
 
-/// `swap(amount_in, minimum_amount_out, token_in_index, token_out_index)`.
+/// `swap(amount_in: u64, minimum_amount_out: u64, token_in_index: u8,
+/// token_out_index: u8)`: 26 bytes of instruction data, the two slot indices
+/// coming from the `Venue::Coffer` variant.
 ///
 /// Accounts are forwarded exactly as the off-chain builder produced them
-/// (`CofferVenue::generate_swap_instruction`): pool(w), mint_in, mint_out,
-/// TitanPDA's input ATA(w), TitanPDA's output ATA(w), vault_in(w),
-/// vault_out(w), TitanPDA (signer via seeds), token_program_in,
-/// token_program_out. `minimum_amount_out` is 0. This local router template
-/// has no route-level minimum-output check; a production route must provide
-/// that protection separately.
+/// (`CofferVenue::generate_swap_instruction`), the ten accounts of the
+/// program's `Swap` context: pool(w), mint_in, mint_out, TitanPDA's input
+/// ATA(w), TitanPDA's output ATA(w), vault_in(w), vault_out(w), TitanPDA
+/// (signer via seeds), token_program_in, token_program_out. A pool without a
+/// native hook, whose mints have no armed transfer hook, needs no remaining
+/// accounts; the venue refuses every other pool. `minimum_amount_out` is 0:
+/// this local router template has no route-level minimum-output check, so a
+/// production route must provide that protection separately.
 pub fn swap(
     token_in_index: u8,
     token_out_index: u8,

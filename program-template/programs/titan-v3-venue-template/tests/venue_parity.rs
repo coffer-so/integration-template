@@ -44,13 +44,12 @@ fn venue_enum_matches_route_builder() {
         ),
     ];
 
-    // The CofferPool variant must be discriminant 1 followed by the two u8s.
+    // The Coffer variant is discriminant 1 followed by the two slot indices.
     assert_eq!(
-        ProgramVenue::Coffer {
+        borsh::to_vec(&ProgramVenue::Coffer {
             token_in_index: 6,
             token_out_index: 2,
-        }
-        .try_to_vec()
+        })
         .unwrap(),
         vec![1, 6, 2]
     );

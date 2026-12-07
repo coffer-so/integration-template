@@ -40,6 +40,7 @@ async fn check<V: TradingVenue + FromAccount>(rpc_url: &str, pool: Pubkey) {
                     output_mint: om,
                     amount: x,
                     swap_type: SwapType::ExactIn,
+                    toxicity_score: None,
                 })
                 .unwrap()
         };

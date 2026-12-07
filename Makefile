@@ -2,7 +2,7 @@
 #
 #   make build-program   run anchor build for the route program
 #   make check-structure lib tests + scorecard assertion + enum parity
-#   make test-coffer-offline Coffer math/domain/refresh + pinned-ELF parity
+#   make test-coffer-offline Coffer source parity, pinned-ELF fixtures, policy, creation parser
 #   make test-example   reference (Raydium) suite — must be green / skipped
 #   make test-venue      YOUR venue's suite (red until you implement YourVenue)
 #   make scorecard       print the integration scorecard only
@@ -23,9 +23,9 @@
 RAYDIUM := 675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8
 SPL_CALC_1 := sspUE1vrh7xRoXxGsg7vR1zde2WdGtJRbyK9uRumBDy
 SPL_CALC_2 := ssmbu3KZxgonUtjEMCKspZzxvUQCxAFnyh1rcHUeEDo
-# Coffer program. The production build is committed at programs/<id>.so
-# (sha256 5128c578…, pinned by tests/coffer_fixtures.rs), so this only
-# dumps it on a checkout that lost the file.
+# Coffer program (contract release v6.1). The production build is committed at
+# programs/<id>.so (sha256 b6c3af13…, pinned by tests/coffer_fixtures.rs), so
+# this only dumps it on a checkout that lost the file.
 COFFER := 8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu
 PROGRAMS := $(RAYDIUM) $(SPL_CALC_1) $(SPL_CALC_2) $(COFFER)
 
@@ -90,13 +90,13 @@ _venue-phase:
 		cargo test --quiet $(RELEASE_PROFILE) --test your_venue -- --skip construction --nocapture >$$log 2>&1; rc1=$$?; \
 		cargo test --quiet $(ASSERT_PROFILE) --test your_venue -- construction --nocapture >>$$log 2>&1; rc2=$$?; \
 		cargo test --quiet $(RELEASE_PROFILE) --test your_venue_creation -- --nocapture >>$$log 2>&1; rc3=$$?; \
-		if [ $$rc1 -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ]; then st=red; dt='implement src/your_venue/mod.rs + tests/your_venue_creation.rs'; \
+		if [ $$rc1 -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ]; then st=red; dt='see target/log-venue-off.txt'; \
 		elif grep -q 'SKIP' $$log; then st=skipped; dt='set SOLANA_RPC_URL'; \
 		else st=ok; dt='venue suite passed'; fi; \
 		printf '  %-24s  %-8s  %s\n' 'Off-chain' "$$st" "$$dt"
 	@log=target/log-venue-prog.txt; \
 		cargo test --quiet $(PROGRAM) --release --test your_venue_route -- --nocapture >$$log 2>&1; rc=$$?; \
-		if [ $$rc -ne 0 ]; then st=red; dt='implement YourVenue + your program venue module'; \
+		if [ $$rc -ne 0 ]; then st=red; dt='see target/log-venue-prog.txt'; \
 		elif grep -q 'SKIP' $$log; then st=skipped; dt='needs fresh anchor build + RPC + dumps'; \
 		else st=ok; dt='route suite passed'; fi; \
 		printf '  %-24s  %-8s  %s\n' 'On-chain program' "$$st" "$$dt"
@@ -109,12 +109,12 @@ build-program:
 
 check-structure: _unit-phase
 
-# Exact output/post-state against the committed ELF, routing-domain boundaries,
-# freeze/thaw and failed-refresh regressions. No RPC or validator required.
-# Source parity additionally uses ../contracts or COFFER_CONTRACT_SRC.
+# Source parity against the contract (COFFER_CONTRACT_SRC or a sibling
+# checkout; SKIPs without it), exact output/post-state against the committed
+# ELF, venue policy and the creation-parser fixture. No RPC required.
 test-coffer-offline:
 	cargo test $(RELEASE_PROFILE) --lib --test coffer_source_parity \
-		--test coffer_fixtures --test coffer_vault_freeze --test your_venue_creation
+		--test coffer_fixtures --test coffer_policy --test your_venue_creation
 
 test-example: _example-sim-phase
 	@echo

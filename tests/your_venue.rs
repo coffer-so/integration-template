@@ -1,18 +1,32 @@
-//! The Coffer `Coffer` venue's suite — the same shared assertions the
-//! Raydium example passes, run against `CofferVenue` on several live
-//! mainnet pools that cover the venue's shape space:
+//! The Coffer venue's suite — the same shared assertions the Raydium example
+//! passes, run against `CofferVenue` on live mainnet v6.1 pools that cover
+//! the venue's shape space (census of the 33 live 2304-byte pools,
+//! 2026-12-07; no live pool has a native hook):
 //!
-//! - `5dDez…` — 4 tokens, equal weights, one Token-2022 mint, range manager on;
-//! - `CSgrE…` — 9 tokens (72 directions), uneven weights, and token slot 6
-//!   has a LIVE sell-off cap (10% / window) with a surge curve (80% → 25%),
-//!   so the cap and conservative surge-free partial-fill limit run against
-//!   the production program; full surge parity lives in coffer_fixtures;
+//! - `5dDez…` — 4 tokens (WSOL, a Token-2022 mint, USDC, USDT), equal
+//!   weights, range manager on;
+//! - `CSgrE…` — 9 tokens (72 directions), uneven weights, the pool with the
+//!   most fully quotable directions, and slot 6 (BONK) has the only LIVE
+//!   sell-off cap (10% / 3600 s) with a surge curve (80% threshold, 5% → 10%
+//!   → 25%, kink 95), so the cap and the surge-free partial-fill limit run
+//!   against the production program (full surge parity lives in
+//!   `coffer_fixtures`);
 //! - `BN4wp…` — 2 tokens, 80/20 weights;
-//! - `AL4yx…` — 2 tokens whose LP-owned balance is tiny next to the virtual
-//!   balance, so the upper bound is set by `AmountOutExceedsBalance`.
+//! - `AL4yx…` — 2 tokens (USDC/USDT) whose LP-owned balance is tiny next to
+//!   the virtual balance, so the upper bound is set by
+//!   `AmountOutExceedsBalance`.
 //!
-//! Like the example suite, the tests SKIP when `SOLANA_RPC_URL` (and, for the
-//! simulations, `programs/8iQt….so`) are absent.
+//! The pools created on the v6.1 program (`51wBg…`, `613qK…`, `9CfAW…`,
+//! `7FRTN…`, `HyHLB…`) hold Token-2022 mints whose extensions (an unarmed
+//! `TransferHook`, `Pausable`, `DefaultAccountState`, `ScaledUiAmount`,
+//! `PermanentDelegate`) require the matching account extensions on every
+//! token account the swap touches (`util/transfer_fee.rs`). The shared
+//! harness funds the user with plain 165-byte token accounts, which the
+//! program rejects with `InvalidVault`, so those pools cannot be simulated
+//! here; every non-simulation test passes on them. `COFFER_TEST_POOL=<pubkey>`
+//! runs the suite against any single live pool. Like the example suite, the
+//! tests SKIP when `SOLANA_RPC_URL` (and, for the simulations,
+//! `programs/8iQt….so`) are absent.
 
 mod common;
 
@@ -41,15 +55,17 @@ fn programs() -> Vec<Pubkey> {
 }
 
 fn configs() -> Vec<SuiteConfig> {
-    // `COFFER_TEST_POOL=<pubkey>` narrows the run to one pool.
     let only: Option<Pubkey> = std::env::var("COFFER_TEST_POOL")
         .ok()
         .and_then(|s| s.parse().ok());
-    POOLS
-        .iter()
-        .filter(|p| only.is_none_or(|o| o == **p))
+    let pools: Vec<Pubkey> = match only {
+        Some(pool) => vec![pool],
+        None => POOLS.to_vec(),
+    };
+    pools
+        .into_iter()
         .map(|pool| SuiteConfig {
-            pool: *pool,
+            pool,
             programs: programs(),
         })
         .collect()

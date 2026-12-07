@@ -14,8 +14,8 @@ use std::fmt::Display;
 /// categorize the venue.
 ///
 /// Protocols included here:
-/// - `CofferPool`: Coffer / Cube DEX weighted AMM with virtual liquidity
-///   (program `8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu`).
+/// - `Coffer`: the Coffer weighted AMM with virtual liquidity (program
+///   `8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu`, contract release v6.1).
 /// - `RaydiumAMM`: Raydium’s constant-product AMM on Solana.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PoolProtocol {

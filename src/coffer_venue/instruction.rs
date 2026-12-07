@@ -355,7 +355,13 @@ mod tests {
             let data = init_data(2, Some(len));
             assert_eq!(parse_initialize_pool(&data, &keys(9 + len as usize)), None);
         }
-        assert_eq!(parse_initialize_pool(&init_data(2, Some(2)), &keys(9)), None);
-        assert_eq!(parse_initialize_pool(&init_data(2, Some(2)), &keys(10)), None);
+        assert_eq!(
+            parse_initialize_pool(&init_data(2, Some(2)), &keys(9)),
+            None
+        );
+        assert_eq!(
+            parse_initialize_pool(&init_data(2, Some(2)), &keys(10)),
+            None
+        );
     }
 }

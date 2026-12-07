@@ -6,8 +6,8 @@ pub const MAX_MINTS: usize = 12;
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Copy, Eq, Debug)]
 pub enum Venue {
     RaydiumAmm,
-    /// Coffer Coffer `swap`: the program takes the pool slot indices of
-    /// the input and output mints as instruction arguments.
+    /// Coffer `swap`: the program takes the pool slot indices of the input
+    /// and output mints as instruction arguments.
     Coffer {
         token_in_index: u8,
         token_out_index: u8,

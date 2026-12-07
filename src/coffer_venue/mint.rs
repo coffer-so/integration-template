@@ -11,7 +11,8 @@ use solana_account::Account;
 use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use spl_token_2022::extension::{
-    BaseStateWithExtensions, ExtensionType, StateWithExtensions, pausable::PausableConfig,
+    BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+    pausable::PausableConfig,
     transfer_fee::{MAX_FEE_BASIS_POINTS, TransferFeeConfig},
     transfer_hook::TransferHook,
 };
@@ -32,6 +33,9 @@ pub enum MintBlock {
     NonTransferable,
     /// A transfer-fee schedule above 100%, which the pool program refuses.
     InvalidTransferFee,
+    /// The pool vault lacks a token-account extension the mint requires
+    /// (the pool program refuses the transfer with `InvalidVault`).
+    VaultExtensionMissing,
 }
 
 impl MintBlock {
@@ -42,6 +46,7 @@ impl MintBlock {
             MintBlock::Paused => "MintPaused",
             MintBlock::NonTransferable => "NonTransferableMint",
             MintBlock::InvalidTransferFee => "InvalidMintTransferFee",
+            MintBlock::VaultExtensionMissing => "VaultExtensionMissing",
         }
     }
 }
@@ -52,6 +57,36 @@ pub(super) struct MintState {
     pub decimals: u8,
     pub transfer_fee: EpochTransferFee,
     pub block: Option<MintBlock>,
+    /// Token-account extensions the pool program requires on both ends of a
+    /// transfer of this mint.
+    pub account_extensions: AccountExtensions,
+}
+
+/// The token-account extensions paired with a mint's `TransferFeeConfig`,
+/// `TransferHook` and `PausableConfig`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AccountExtensions {
+    pub transfer_fee_amount: bool,
+    pub transfer_hook_account: bool,
+    pub pausable_account: bool,
+}
+
+impl AccountExtensions {
+    /// The extensions present in a token account's TLV list.
+    pub fn of(extensions: &[ExtensionType]) -> Self {
+        Self {
+            transfer_fee_amount: extensions.contains(&ExtensionType::TransferFeeAmount),
+            transfer_hook_account: extensions.contains(&ExtensionType::TransferHookAccount),
+            pausable_account: extensions.contains(&ExtensionType::PausableAccount),
+        }
+    }
+
+    /// `true` when an account with `self` satisfies a mint requiring `required`.
+    pub fn satisfies(self, required: Self) -> bool {
+        (self.transfer_fee_amount || !required.transfer_fee_amount)
+            && (self.transfer_hook_account || !required.transfer_hook_account)
+            && (self.pausable_account || !required.pausable_account)
+    }
 }
 
 /// Decode a mint owned by `token_program` at `epoch`.
@@ -71,6 +106,7 @@ pub(super) fn read(
             decimals: mint.decimals,
             transfer_fee: EpochTransferFee::NONE,
             block: None,
+            account_extensions: AccountExtensions::default(),
         });
     }
     if *token_program != spl_token_2022::ID {
@@ -90,8 +126,7 @@ pub(super) fn read(
     let mut transfer_fee = EpochTransferFee::NONE;
     if let Ok(config) = mint.get_extension::<TransferFeeConfig>() {
         if u16::from(config.older_transfer_fee.transfer_fee_basis_points) > MAX_FEE_BASIS_POINTS
-            || u16::from(config.newer_transfer_fee.transfer_fee_basis_points)
-                > MAX_FEE_BASIS_POINTS
+            || u16::from(config.newer_transfer_fee.transfer_fee_basis_points) > MAX_FEE_BASIS_POINTS
         {
             block = Some(MintBlock::InvalidTransferFee);
         }
@@ -118,5 +153,10 @@ pub(super) fn read(
         decimals: mint.base.decimals,
         transfer_fee,
         block,
+        account_extensions: AccountExtensions {
+            transfer_fee_amount: extensions.contains(&ExtensionType::TransferFeeConfig),
+            transfer_hook_account: extensions.contains(&ExtensionType::TransferHook),
+            pausable_account: extensions.contains(&ExtensionType::Pausable),
+        },
     })
 }

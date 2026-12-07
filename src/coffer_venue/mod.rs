@@ -304,6 +304,14 @@ impl CofferVenue {
                 block.name(),
             )));
         }
+        // The program requires the live mint decimals to equal the pinned ones.
+        if self.decimals[i] != self.pool.token_decimals[i]
+            || self.decimals[j] != self.pool.token_decimals[j]
+        {
+            return Some(TradingVenueError::AmmMethodError(ErrorInfo::StaticStr(
+                ErrorCode::PinnedDecimalsMismatch.name(),
+            )));
+        }
         None
     }
 
@@ -676,6 +684,9 @@ impl TradingVenue for CofferVenue {
             )?;
             vault_frozen[i] = vault.frozen;
             vault_amount[i] = vault.amount;
+            if mint_block[i].is_none() && !vault.extensions.satisfies(mint.account_extensions) {
+                mint_block[i] = Some(MintBlock::VaultExtensionMissing);
+            }
         }
 
         let mut refreshed = self.clone();

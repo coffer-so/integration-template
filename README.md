@@ -148,365 +148,201 @@ our team and go through the next stages of integration.
 
 ## Coffer venue
 
-This fork implements the template for **Coffer / Cube DEX**
-(mainnet program `8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu`, contract
-branch `main`): a 2..=10-token weighted AMM with virtual liquidity, a
-ceil-rounded swap fee with a protocol cut, a per-token sliding-window sell-off
-cap and a surge fee that rises as that window fills.
-
-### Naming
-
-The product is Coffer; the on-chain program crate still carries its earlier
-internal name. This repository uses Coffer names everywhere. Wire
-compatibility is untouched: every Anchor discriminator is a hard-coded byte
-constant (`src/coffer_venue/instruction.rs`, pinned by a unit test to the
-sha256 digest of its wire name, given as hex), the pool PDA seed keeps its
-bytes as a byte-array literal, and the verbatim port is generated from the
-contract source through a deterministic rename map
-(`scripts/port_coffer_math.py`; the same map is applied by
-`tests/coffer_source_parity.rs` before comparing).
+This fork implements the template for **Coffer** (mainnet program
+`8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu`, contract release **v6.1**,
+tag `v6.1-rc9`): a 2..=10-token weighted AMM with virtual liquidity, a
+ceil-rounded swap fee split between the protocol, the pool creator and the
+LPs, a per-token sliding-window sell-off cap and a surge fee that rises as
+that window fills. Pools may hold SPL Token and Token-2022 mints.
 
 ### What is implemented
 
 | Layer | Where |
 | --- | --- |
-| Verbatim math port | `src/coffer/{constants,math/*}.rs` are byte-for-byte copies of the contract modules (only `use` lines differ); `src/coffer/swap.rs` embeds the swap handler's guard / fee / curve / surge-fee / payout / state-update segments verbatim; `src/coffer/{state,errors,prelude}.rs` mirror the Anchor-only pieces. `tests/coffer_source_parity.rs` diffs all of it against the contract source and fails on drift. Regenerate with `python3 scripts/port_coffer_math.py [<Coffer src dir>]`. The `coffer` module is `#[rustfmt::skip]` for that reason. |
-| Quote layer | `src/coffer_venue/mod.rs` — `CofferVenue` (`PoolProtocol::Coffer`, displayed as `"Coffer"`), `parse_pool_creations`, `update_state` (pool + mints + vaults + Clock sysvar), `directions_num`, `quote`, `generate_swap_instruction`, `AddressLookupTableTrait`. `price.rs` is the closed-form marginal price; `instruction.rs` the `swap` builder. |
+| Contract port | `src/coffer/{constants,math/*}.rs` are byte-for-byte copies of the contract modules (only `use` lines and `crate::` paths differ) and `errors.rs` is generated from the contract's error enum: `python3 scripts/port_coffer_math.py [<coffer-pool crate src>]`. `state.rs` mirrors the 2304-byte pool account field for field; `swap.rs` is the swap handler with the account plumbing, CPIs and events removed. The `coffer` module is `#[rustfmt::skip]`. |
+| Quote layer | `src/coffer_venue/mod.rs`: `CofferVenue` (`PoolProtocol::Coffer`), `parse_pool_creations`, `update_state` (pool + mints + vaults + Clock sysvar), `directions_num`, `quote`, `generate_swap_instruction`, `AddressLookupTableTrait`. `price.rs` is the closed-form marginal price, `domain.rs` the surge-free routing domain, `mint.rs` / `vault.rs` the Token-2022 and vault state a swap depends on, `instruction.rs` the `swap` builder and the `initialize_pool` decoder. |
 | Route builder | `Venue::Coffer { token_in_index, token_out_index }` in `src/swap_route/mod.rs`. |
 | Program layer | `program-template/.../venues/coffer.rs` CPI adapter, dispatch in `swap_route_v3.rs`, parity cases in `tests/venue_parity.rs`, route simulation in `tests/your_venue_route.rs`. |
-| Production bytecode | `programs/8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu.so` (sha256 `5128c578…`, committed, pinned by the fixture suite) so the offline fixtures run the exact mainnet build. |
+| Production bytecode | `programs/8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu.so` (sha256 `b6c3af13…5f9cb13`, 1 105 888 bytes, byte-identical to the mainnet program), committed and pinned by the fixture suite so the offline tests run the exact mainnet build. |
 
-Quote semantics: disabled pools/swaps, an inactive input token, or a frozen
-input/output SPL vault cannot trade. `amount == 0` returns a zero-output
-sentinel on otherwise available directions. Window, LP-balance and routing
-limits produce a **partial fill** (`not_enough_liquidity = true`, `amount` =
-the supported input, `expected_output` = exact output at that amount). The
-caller must request that returned amount when building the executed swap;
-`generate_swap_instruction` preserves its input request, as Titan requires.
-`minimum_amount_out` is 0. The local router template does not enforce a
-route-level minimum output. Production integration must separately confirm
-where the user's minimum received amount is enforced on-chain; output parity
-tests do not validate that protection.
+### Pools the venue refuses
 
-**Surge routing policy:** the exact contract port still calculates the full
-four-segment surge fee, but Titan quotes only the prefix where the contract
-charges zero surge. This replaces the net-output-peak heuristic: real downward
-output steps can occur before that peak, so a positive marginal price cannot
-honestly represent the full curve. With `cap` and `before` resolved by the
-contract's window transition at the refreshed Clock, the additional gross
-input limit is
+- **Pools with a native pool hook.** A pool can be created with a
+  `hook_program` (immutable): third-party code the pool calls before and
+  after every swap, which can deny the swap or override the fee rate, and
+  whose account slice must lead the instruction's remaining accounts. No
+  off-chain quote can reproduce it, so such a pool is rejected at every entry
+  point: `from_account`, `update_state`, `quote`,
+  `generate_swap_instruction`; `parse_pool_creations` does not report its
+  creation. The protocol admin's `hook_disabled` switch does not lift the
+  refusal (it can be flipped back between a quote and the swap). The policy
+  lives in one function, `coffer_venue::unsupported_pool`. No mainnet pool has
+  a hook today.
+- **Accounts that are not v6.1 pools.** A pool account must be exactly 2304
+  bytes. A pre-v6.1 pool (1683 bytes) cannot be swapped until it is migrated
+  (`LayoutVersionMismatch` on-chain) and is refused here too.
+
+### Quote semantics
+
+A direction cannot trade, and `quote` returns an error, while any of these
+holds: the pool or its swaps are disabled; the input token is deactivated
+(buying it still works); either vault is frozen; a mint's live decimals differ
+from the value pinned on the pool; either mint cannot move through a plain
+transfer right now (see Token-2022 below). Each condition is re-read on every
+refresh and lifts on the first refresh after it clears.
+
+`amount == 0` returns a zero-output sentinel with the spot price on every
+tradable direction. Window, LP-balance, vault-balance and routing limits
+produce a **partial fill** (`not_enough_liquidity = true`, `amount` = the
+largest supported input, `expected_output` = the exact output at that
+amount). The caller must request that returned amount when building the
+executed swap; `generate_swap_instruction` preserves its input request, as
+Titan requires. `minimum_amount_out` is 0: the route-level minimum output is
+the router's responsibility.
+
+**Fees.** The swap fee is `ceil(input * swap_fee_rate / 1e6)`. Its split
+(protocol share rounded up, creator share of the remainder rounded down, LPs
+keep the rest) changes the pool's balances but never the user's output, and
+the port reproduces all three buckets exactly.
+
+**Sell-off window.** Each token can cap how much of it is sold per sliding
+window, as a share of its virtual balance snapshotted when the window opens.
+The quote runs the contract's own window transition (rotation, snapshot,
+carry-over rescale) at the refreshed Clock. Buying a capped token rebases its
+open window, so a token's sell limit moves after swaps in either direction.
+
+**Surge (dynamic) fee routing policy.** Past a configurable fill threshold of
+that window the contract carves a surge fee out of the output: the taxed span
+is cut into four moving segments, each charged at its own average rate. That
+charge has no pointwise derivative and, with a curve that reaches 100%, the
+net output stops growing, so Titan's pricing contract (monotone output,
+positive non-increasing marginal price consistent with the output) cannot be
+met there. The venue therefore quotes only the prefix where the contract
+charges zero surge. With `cap` and `before` resolved by the contract's window
+transition, the additional input limit is
 
 ```text
-max(0, floor((cap * (threshold + 1) - 1) / 10000) - before)
+max(0, floor(cap * threshold / 10000) - before)
 ```
 
-for a nonzero cap and an enabled surge curve with `threshold < 10000`.
-This includes the last zero-fee integer fill cell. Cap zero permits no fill;
-disabled caps/curves and threshold 10000 impose no additional surge limit.
-The LP-balance limit can reduce the amount further. Beyond this prefix the
-adapter returns a partial fill; once the window is already in the surge zone,
-positive requests return zero fill and `bounds` has no tradable range. The
-reverse direction remains independently evaluated. `price` is the smooth
-weighted-curve derivative on this admitted prefix, with the ordinary input
-fee accounted for; it does not pretend to differentiate the surge segments.
-Full surge routing needs a compatible quote convention from Titan or a
-contract change. No on-chain code is changed by this policy.
+for a non-zero cap and an enabled surge curve with `threshold < 10000`.
+Beyond it the venue returns a partial fill; once the window is in the surge
+zone, positive requests return zero fill and `bounds` has no tradable range,
+while the reverse direction is evaluated independently. The port itself
+(`CofferVenue::quote_onchain`, `coffer::swap::quote_exact_in`) computes the
+full surge charge and matches the program across the whole window.
 
-Every update reloads pool, mints, vaults and Clock and rebuilds the limits and
-curve parameters. A failed update invalidates quoting until a complete update
-succeeds. SPL Token and Token-2022 vault freeze is checked independently of
-the Coffer `is_active` flag: the former blocks either side of the frozen vault,
-whereas `is_active = false` only blocks selling that token. These checks cover
-pool vaults; user token accounts are not part of a venue snapshot.
+**Token-2022.**
 
-### Test tiers
+- Plain Token-2022 mints, and mints carrying extensions that do not change a
+  transfer (metadata, mint close authority, permanent delegate,
+  interest-bearing, scaled UI amount, default account state, an *unarmed*
+  transfer hook, an *unpaused* pausable config), trade like SPL mints.
+- **Transfer fees.** `quote` is the pool's exchange function: input atoms
+  reaching the vault to output atoms leaving the vault. It does not apply
+  mint transfer fees; they are reported through `TokenInfo`
+  (`transfer_fee`, `maximum_fee`, resolved for the refreshed epoch) and
+  applied by the router, as the template requires. The program takes the
+  gross amount the user sends and nets both legs, so for a user sending `x`:
+  `received = f(x - fee_in(x)) - fee_out(f(..))`, where `f` is
+  `quote(..).expected_output`. The policy suite proves that identity against
+  the production program, and `CofferVenue::quote_onchain` is the same
+  pipeline in one call. The sell-off window is consumed by the net input.
+- A mint with an **armed transfer hook** (the extension names a program)
+  needs the hook's extra accounts in every transfer; a **paused** mint
+  rejects every transfer. Both block every direction touching that token and
+  nothing else (`MintBlock`), as does a pool vault that lacks the
+  token-account extension its mint requires (`InvalidVault` on-chain).
+
+**Refresh.** Every update reloads the pool, mints, vaults and Clock and
+rebuilds the limits and curve parameters; nothing a quote reads survives a
+refresh. A failed update leaves the venue uninitialized until a complete one
+succeeds. The token set is the only thing fixed at construction (the contract
+cannot change it), and `update_state` rejects a pool whose mints or token
+programs differ from the ones it was built from. `directions_num` is
+structural: every ordered pair of slots, independent of mutable state, so a
+direction that is merely paused is never dropped; `bounds` and `quote`
+answer whether it can trade now.
+
+### Tests
 
 ```bash
-# 1. no RPC: unit tests, verbatim-port parity, scorecard, enum parity
+# no RPC: unit tests (including the contract's own math tests), scorecard, enum parity
 make check-structure
-cargo test --release --test coffer_source_parity   # needs ../contracts or COFFER_CONTRACT_SRC=<program crate>/src
 
-# 2. no RPC: routing policy, refresh/freeze and exact pinned-ELF parity
-make test-coffer-offline
+# no RPC: source parity, pinned-ELF fixtures, policy suite, creation fixture
+COFFER_CONTRACT_SRC=<coffer-pool crate>/src make test-coffer-offline
 
-# 3. RPC-gated: the shared suite on live pools, and the route program
+# RPC-gated: the shared suite and the route program on live pools
 export SOLANA_RPC_URL=https://...
 make build-program && make dump-programs
 make test-example
-make test-venue            # COFFER_TEST_POOL=<pubkey> narrows to one pool
-cargo run --release --example mvt_diag   # per-direction MVT residual report
+make test-venue                 # COFFER_TEST_POOL=<pubkey> narrows to one pool
+cargo test --release --test coffer_live_census -- --nocapture
 ```
 
-Tier 2 builds synthetic pools with the real layout, PDA seeds and ATAs, and
-proves against the production program: exact payouts and exact post-swap pool
-state on size grids; the exact `MaxSelloffExceeded` boundary (largest passing
-input = the reported partial-fill amount); split-vs-whole sequences with a
-state refresh between legs; window rotation after one and two periods incl.
-the carry-over rescale when the snapshot changes; five surge-curve shapes
-(kinked, no kink, threshold 0, near-100% threshold, 20/80 weights); a zero-fee
-pool; dust inputs; output capped by the LP balance (protocol fees excluded);
-deactivated input token / disabled pool / disabled swaps; a 10-token pool with
-Token-2022 mints and two capped slots; the u64 balance ceiling.
+| Suite | What it proves |
+| --- | --- |
+| `--lib` | The port's unit tests plus the contract's own unit and property tests of the copied math, the layout offsets, the creation decoder, the routing-domain boundary against the contract's surge function. |
+| `tests/coffer_source_parity.rs` | The copied modules are byte-identical to the contract; error variants, messages and frozen codes match; every account struct matches the contract field for field and its documented offsets; the swap handler, hook and transfer-fee sources match pinned digests, so a contract change forces a re-review of `src/coffer/swap.rs`. SKIPs without the contract checkout. |
+| `tests/coffer_fixtures.rs` | Synthetic pools with the real layout, PDAs and vaults, executed on the production ELF in LiteSVM. Every swap asserts the user and vault deltas and a **byte-identical post-swap pool account**; every refusal asserts the program's revert code. Covers 50/50, 80/20, 20/80 and 10-token pools (decimals 0 to 18, both token programs) across fee, protocol-share and creator-share configurations; the sell-off window (exact boundary, chunked sells, rotation after one and two periods, disabled, zero and tightened caps, buy-side rebase); eight surge-curve shapes across the whole window and the routing policy at its boundary; kill switches, LP- and vault-balance caps, a broken concentration slot, the u64 ceiling, dust; state rewritten between refreshes (range-manager moves, reconfiguration, liquidity scaling) and a stale clock; Titan's pricing invariants; quote latency (60 to 70 ns) and no allocation in `quote`. |
+| `tests/coffer_policy.rs` | Hooked pools refused at every entry point for every flag combination, with the program's `HookAccountsInvalid` / `HookPaused` behaviour and the disabled-hook case where the program accepts a swap the venue still refuses; the Token-2022 matrix (transfer fee on either or both sides, capped, epoch schedules, 0% and 100%, the fee composition identity, armed and unarmed transfer hooks, paused and resumed mints, pinned decimals, other extensions, malformed TLV); vault freeze and thaw on both token programs; layout, owner and discriminator refusals; failed refreshes. |
+| `tests/your_venue_creation.rs` | A real mainnet v6.1 `initialize_pool` instruction is decoded to its pool and mints; a creation naming a hook and a pre-v6.1 creation are not reported. |
+| `tests/your_venue.rs`, `program-template/.../tests/your_venue_route.rs` | Titan's shared suite and the routed `swap_route_v3` simulation on live pools. |
+| `tests/coffer_live_census.rs` | Every live v6.1 pool: classification, and exact parity of real swaps on the production ELF with token accounts that carry the extensions each mint requires. |
 
-Live pools used by tier 3 (`tests/your_venue.rs`): `5dDez…` (4 tokens, a
-Token-2022 mint), `CSgrE…` (9 tokens; slot 6 has a LIVE 10% sell-off cap with an
-80% → 25% surge curve), `BN4wp…` (80/20 weights), `AL4yx…` (LP balance far
-below the virtual balance). The route simulation uses `5dDez…` and `BN4wp…`.
+Live census on 2026-12-07 (33 v6.1 pools): none has a native hook or a
+non-zero transfer fee; 27 initialize and 6 are unseeded (their vaults do not
+exist yet); 353 of 400 declared directions are quotable, and 1 059 swaps
+executed on the production ELF matched the quote and the predicted pool
+account exactly, including the pools holding Token-2022 mints with
+`Pausable`, an unarmed `TransferHook`, `DefaultAccountState`,
+`ScaledUiAmount` and `PermanentDelegate`. One pool holds a mint with an armed
+transfer hook: the venue blocks both of its directions and the plain swap
+reverts on-chain.
 
-### Earlier measurements (before the conservative surge policy)
-
-- Quote latency (Apple M-series, `--release`): ~0.2 µs for a plain quote,
-  ~0.5 µs on a fixture grid, ~0.7 µs with the cap and surge fee active
-  (`quote_latency_report`, `examples/quote_bench.rs`). The template's
-  `quoting_speed` test passes on all four live pools.
-- Exact on-chain parity: `bound_simulation` / `random_samples` pass on all four
-  live pools (200 random sizes per direction, 88 directions) and the route
-  simulation passes on every direction of both route pools.
+Live pools used by the shared suite: `5dDez…` (4 tokens, one Token-2022
+mint), `CSgrE…` (9 tokens; slot 6 has the only live sell-off cap, 10% per
+hour, with an 80% surge threshold), `BN4wp…` (80/20 weights), `AL4yx…` (LP
+balance far below the virtual balance). The route simulation uses `5dDez…`
+and `BN4wp…`.
 
 ### Known limitations
 
-- **`mean_value_theorem` (shared suite) is red on two of the four live pools.**
-  The contract rounds the swap fee UP in *input* atoms, so the exact output
-  curve is a staircase with a flat step every `1/fee_rate` atoms. The shipped
-  test allows two *output* atoms of slack per chord; on directions that pay
-  more than ~2 output atoms per input atom (e.g. USDC → BONK, USDC → a
-  12-decimal mint) one input atom of fee rounding on a chord of 40–250 atoms
-  exceeds it. Measured: violations only at input sizes ≤ 110 809 atoms, worst
-  5.7% (2%-fee pool, ~50-atom chord containing one fee step); no pointwise
-  price can pass there (a chord with a step followed by one without forces
-  `p(b) ≤ chord₁ < chord₂ ≤ p(b)`). With one input atom of slack —
-  `atol = (2 + price_a) / (b - a)` — every one of the 88 directions passes with
-  zero violations (`examples/mvt_diag.rs`). The Raydium reference is unaffected
-  only because its output/input atom ratio is ~1.4.
-- Full surge-fee swaps are intentionally outside the Titan routing domain.
-  The previous peak/continuous-price approximation did not satisfy the
-  pricing interface, including on inputs before the estimated peak. Tests
-  reproduce the actual output declines against the pinned ELF and check that
-  those inputs are excluded. Separate raw-port tests still exercise every
-  surge shape, compare exact payouts and compare the complete post-swap pool
-  account. Restricting surge does not remove the input-fee rounding limitation
-  described above; the shared pricing tolerances have not been relaxed.
-- The window arithmetic uses the Clock sysvar captured at `update_state` (the
-  sysvar is in `get_required_pubkeys_for_update`, so it refreshes with the
-  pool). Without a refresh between the quote and the landing block, the
-  execution differs from the quote only through the window position, and only
-  in one direction is that unsafe — see "Clock staleness" below.
-- Overflow of the vault *token account* (`vault + amount_in > u64::MAX`) is not
-  predicted from pool state alone; it needs more than `2^64 - vault` atoms.
-- `parse_pool_creations` targets the `main` instruction shape (mints in
-  `remaining_accounts`); pre-upgrade creations that passed a `tokens` vector
-  are not recognised.
-- `directions_num` is STRUCTURAL: every ordered pair of the pool's slots,
-  regardless of the pool's mutable state. A deactivated input token, an
-  exhausted sell-off window or a sidelined output token are answered by
-  `quote` (contract error / zero fillable atoms) and by `bounds` (no quotable
-  range), never by dropping the pair — see "Declared directions" below.
-
-### Local-validator matrix (sell-off window + surge fee, end to end)
-
-`scripts/local-stand/` brings up a `solana-test-validator` with the production
-Coffer ELF at the mainnet program id, the Titan router built from
-`program-template` at `T1TAN…`, and the live `CofferPoolConfig` (`E9K7…`,
-`protocol_admin` rewritten to the local wallet so `set_pool_enabled` can be
-exercised). `local-stand setup` then creates local mints (BONK-like 5 dec,
-USDC-like 6 dec, SOL-like 9 dec, a metadata-only Token-2022 mint), the
-TitanPDA, and one real pool per configuration below — created, seeded and
-configured with the local wallet as pool admin — and writes
-`scripts/local-stand/stand.json`.
-
-```bash
-make build-program                 # router ELF for the validator
-scripts/local-stand/up.sh          # validator + mints + 32 pools (~2 min); prints the addresses
-scripts/local-stand/run-matrix.sh  # tiers 1-5 in order, logs in scripts/local-stand/logs/
-```
-
-Tiers (`tests/local_stand_matrix.rs`, `program-template/.../tests/local_stand_route.rs`,
-`tests/local_stand_range_manager.rs`; shared helpers in `tests/stand/mod.rs`):
-
-1. Titan's shared suite (all eight tests) on every static pool, plus
-   `construction` under the allocation guard;
-2. the program-template route simulation (`swap_route_v3` in LiteSVM) on every
-   static pool, every direction;
-3. REAL `swap_route_v3` transactions through the router on the validator for
-   every direction of every static pool at three sizes (lower bound,
-   geometric middle, upper bound), comparing the user's ATA delta AND the
-   post-swap pool account with `quote()` / `apply_swap`;
-4. dynamic sequences on dedicated pools: chunked sells (direct and routed)
-   until the window is full, the full window reported as unavailable while the
-   program reverts with `MaxSelloffExceeded`, buy side unaffected, surge fee
-   accrual in the output token's protocol bucket, the 100%-fee exhaustion
-   point, real-time rotation on a 20-second window, and the
-   `set_token_active` / `set_swaps_enabled` / `set_pool_enabled` toggles;
-5. pool state changing UNDER the venue (`rm_*` pools): the range manager
-   moving virtual balances and weights, the admin reconfiguring
-   `set_max_selloff`, `add_liquidity` / `remove_liquidity`, and executions
-   without a refresh across a window rotation — see "Range manager and admin
-   changes" below.
-
-Configuration matrix (BONK is slot 0 and capped; `(cap, period, threshold,
-low/mid/high, kink)`; see `CASES` in `src/bin/local_stand.rs`):
-
-| case | pool | config |
-| --- | --- | --- |
-| a_cap_only | 50/50 | cap 10%, surge off |
-| b_thr0_kink50 | 50/50 | cap 10%, thr 0, 0/50/100%, kink 50 |
-| c_thr80_nokink | 50/50 | cap 10%, thr 80%, 0/0/100% |
-| d_thr80_full_fee | 50/50 | cap 10%, thr 80%, 100/100/100% |
-| e_thr999_nokink | 50/50 | cap 10%, thr 99.9%, 0/50/100% (kink 99 with this threshold is rejected on-chain) |
-| e2_thr9899_kink99 | 50/50 | cap 10%, thr 98.99%, 0/50/100%, kink 99 |
-| f_flat | 50/50 | cap 10%, thr 50%, 5/5/5%, kink 60 (kink 50 is rejected: must exceed the threshold) |
-| g_kink1 / g_kink99 | 50/50 | cap 10%, thr 0, 0/20/100%, kink 1 / 99 (kink 100 is rejected on-chain) |
-| h_cap100 / h_cap1 | 50/50 | cap 100% / 1%, thr 50%, 0/25/50%, kink 75 |
-| i_short_period | 50/50 | cap 10%, period 20 s, thr 50%, 0/20/50%, kink 80 |
-| j_surge_no_cap | 50/50 | cap 0 with a surge curve configured (inert) |
-| k_inactive | 50/50 | config b + `set_token_active(BONK, false)` |
-| l_swaps_off / l_pool_off | 50/50 | config a + swaps disabled / pool disabled |
-| w8020_b / w8020_c | 80/20 | configs b / c |
-| m_four_token | SOL/BONK/USDC/MEME22 | BONK cap 10% thr 50% 0/10/30% kink 70; MEME22 (Token-2022) cap 5% thr 80% 0/0/50% |
-| dyn_* | 50/50, 80/20 | dedicated copies of b, c, d, the 20 s pool and b for the sequence tests |
-| rm_short | 50/50 | cap 10%, period 30 s, thr 50%, 0/20/50%, kink 80 — vb moves, rotation, stale execution |
-| rm_w_surge / rm_w_cap | 50/50 | config b / cap only — weight moves |
-| rm_lev | 50/50 | cap 10%, thr 50%, 0/10/30%, kink 70 — USDC vb pushed to 16× |
-| rm_cfg / rm_liq | 50/50 | config b — `set_max_selloff` reconfiguration / liquidity add + remove |
-
-Results of the last clean run (`scripts/local-stand/results/`, reproduced by
-`up.sh && run-matrix.sh`; 32 pools, 4 mints):
-
-These measurements predate the conservative surge routing policy. They
-validate the contract port and the previous integration, not full-surge
-availability in the current adapter. Contract-focused stand scenarios use
-explicit raw-port parity; routing checks use the restricted venue quotes.
-The current offline regressions are `coffer_fixtures` and `coffer_vault_freeze`.
-
-| tier | result |
-| --- | --- |
-| 1 shared suite | 19 static pools × 8 tests: everything passes except `mean_value_theorem` on the 17 pools that have a USDC → BONK direction (see below); `construction` also passes under the allocation guard |
-| 2 route simulation | 19/19 pools, every direction, 430 legs exact |
-| 3 real routed txs | 126 `swap_route_v3` transactions on the validator, 126 exact against the quote AND the predicted pool account (one, on the 20 s pool, exact once the venue clock is set to the block time); `l_swaps_off` / `l_pool_off`: quote refuses, program reverts 6021 / 6020; `k_inactive`: BONK direction declared but unquotable, selling reverts 6054, buying exact; max 284 428 CU per routed tx with the surge active |
-| 5 range manager / admin | see "Range manager and admin changes": every scenario exact against real transactions; the shared suite passes (except the documented `mean_value_theorem` residual) on each mutated pool |
-| 4 dynamic | windows filled in chunks on b / c / 80-20 c (direct) and b (routed, 10 chunks crossing the kink) with every chunk exact; full window → direction still declared, `bounds` errors, quote reports 0 fillable, program reverts `MaxSelloffExceeded`, buy side exact; surge accrual in the USDC protocol bucket equals the sum of the predicted per-chunk fees (2 194 516 753 atoms on b); 100%-fee config: exhaustion point executed exactly, selling past it pays 0 on-chain; 20 s window: fill, rotate after one period (carry-over headroom sold exactly), fresh cap after two; deactivate / swaps-off / pool-off toggles behave as quoted and revert 6054 / 6021 / 6020 |
-
-### Range manager and admin changes (state moving under the venue)
-
-A pool's `pool_admin` and its appointed `range_manager` can rewrite, between
-any two refreshes, everything a quote depends on: `range_manager_update`
-moves `virtual_balance` and/or `normalized_weight` of chosen slots in one
-instruction (bounded per step, compare-and-swap guarded, cooldown, optional
-leverage band); `set_max_selloff` replaces the caps and surge curves;
-`set_token_active` / `set_swaps_enabled` / `set_pool_enabled` flip kill
-switches; `add_liquidity` / `remove_liquidity` scale balances AND the window.
-Tier 5 (`tests/local_stand_range_manager.rs`) drives every one of these on the
-validator and asserts exact parity after each move. The review conclusions:
-
-- **State freshness.** `update_state` re-reads the pool account, every mint,
-  every vault and the Clock sysvar on each refresh and rebuilds the per-direction curve
-  parameters (`rebuild_directions`) from that fresh pool; nothing used by
-  `quote` is cached across refreshes (no lazy fields; `Clone` is field-wise).
-  The only value fixed at construction is the token set
-  (`required_state_pubkeys`, `index_of`, `vault()`), which no instruction of
-  the contract can change after `initialize_pool`; `update_state` rejects a
-  pool whose mints or token programs differ from the ones it was built from.
-  Refresh failure leaves the venue uninitialized until a complete snapshot is
-  accepted; frozen vaults remain valid state and disable only affected pairs.
-- **Declared directions.** `directions_num` returns every ordered pair of
-  slots and nothing else. Titan documents it as the venue's *declared*
-  directions, so a router may evaluate it once at registration; a filter on
-  mutable state (input token deactivated, window exhausted, output slot
-  unseeded) would then permanently drop a direction that was merely paused
-  when the venue was registered. Declaring a paused direction costs nothing:
-  `bounds` reports no quotable range, `quote` returns the contract's error
-  (`TokenInactive`, `InactivePoolError`) or a partial fill of zero atoms, and
-  the direction quotes again as soon as the state allows. (Titan's shared
-  suite assumes every declared direction quotes; the stand runs it through
-  `local_stand::QuotableDirections` on the one pool with a deactivated token
-  and asserts the paused direction explicitly.)
-- **Range manager and the sell-off window.** The quote runs the contract's own
-  `check_and_advance` on a copy of the live row. After a
-  `range_manager_update` the cap therefore stays `max_selloff_pct × old
-  snapshot` (`selloff_vb_snapshot` is not rescaled by the manager — the
-  accepted contract residual, audit L-14) and the surge fill is measured
-  against that cap; at the next rotation the snapshot becomes the moved
-  `virtual_balance` and the carry-over is rescaled by `new / old`, exactly as
-  on-chain (asserted byte for byte on the post-swap account). A weight change
-  leaves the window untouched (fill accounting is in input atoms) and changes
-  the curve, the spot price (`w_in / w_out` enters the derivative) and the
-  surge segment outputs; all are recomputed from the refreshed pool.
-- **Surge domain.** The contract charges four moving segments of the taxed
-  span. Their quantized average rates can produce downward output steps well
-  before the maximum payout. The adapter therefore uses the exact zero-surge
-  prefix described above, recalculated on every refresh, and one shared limit
-  for full/partial quotes and `bounds`. There is no peak search or tolerance
-  extension. `contract_output_declines_are_excluded_from_titan_quotes`
-  reproduces both a broad decline and a sharp valid 1% kink in the pinned ELF;
-  `zero_surge_domain_satisfies_pricing_invariants` checks the retained range
-  with the shared price tolerance, isolating surge from input-fee rounding.
-- **Clock staleness** (a quote at clock `t`, the transaction landing at
-  `t' > t` with no refresh in between). The pool state being unchanged, only
-  the window position differs: (a) inside a window the carry-over decays, the
-  fill falls, the surge rate falls — the execution pays at least the quote;
-  (b) across a rotation with the live `virtual_balance` at or above the
-  snapshot (the usual case: selling the token raises its vb) the accumulated
-  sells become a decaying carry-over on a larger cap — again at least the
-  quote; (c) across a rotation with the live `virtual_balance` BELOW the
-  snapshot — after buys of the token, an LP exit, or a range-manager cut — the
-  new cap is smaller, the same input lands at a higher fill, and the execution
-  pays LESS than quoted or reverts with `MaxSelloffExceeded`. Measured on the
-  stand (tier 5, `rm_short`, 30 s window): (b) quoted 214 427 934, received
-  337 101 206; (c) after the manager cut BONK's vb by 49%: quoted
-  4 287 845 199, received 4 042 376 300 (5.7% less). In every case the venue
-  math evaluated at the block time reproduces the execution exactly, i.e. the
-  residual is purely the clock. Decision: the venue quotes the contract's
-  arithmetic at the refreshed clock and does NOT pre-empt a rotation. A
-  "min over now and the post-rotation state" policy would under-quote every
-  capped direction of every pool for a horizon before each boundary (the
-  post-rotation state is also unknowable exactly: the snapshot it takes is
-  the live vb at landing time, which other swaps move), would break the
-  exact-parity contract the suite checks, and would still not cover a
-  transaction landing later than the horizon. Refreshing per slot reduces
-  stale-state exposure but cannot guarantee the landing state. Keep the Clock
-  sysvar (already in `get_required_pubkeys_for_update`) refreshed with the pool.
-  A route-level minimum-output check is required to reject execution below
-  the user's accepted output. That check is absent from this local router
-  template; its presence in Titan's production transaction must be confirmed.
-  Note that the template's `RpcClientCache` keeps
-  positive entries forever, so a caller must `reset_cache` or use a fresh
-  cache before each refresh, otherwise `update_state` re-decodes the same
-  pool and clock.
-- **Encapsulation.** `pool`, `now` and the per-direction parameters derived
-  from them are private and only written together by `update_state`
-  (`pool()`, `now()`, `epoch()`, `fill_limit()` are the read accessors), so
-  no caller can desynchronise the cached curve parameters from the pool.
-
-Findings from the matrix:
-
-- A routed Coffer leg with the surge fee active does NOT fit the router's
-  default 200 000 CU: the router spends ~45k CU creating the TitanPDA ATAs and
-  the 4-segment surge charge costs the swap four extra curve evaluations
-  (`<program> … consumed 123388 of 123388 compute units … exceeded CUs
-  meter`). Measured per routed tx: 160–168k CU without surge, 250–285k with it.
-  The LiteSVM harness simulates at 1.4M CU, which is why the route simulation
-  never showed it. Tier 3/4 prepend `SetComputeUnitLimit(600_000)`; Titan's
-  router client must budget accordingly.
-- The sell-off window is a function of the clock. A quote at clock `t` and a
-  transaction landing at block time `t' > t` differ when the window rotates in
-  between (20 s pool) or when a non-zero carry-over decays with the surge
-  active; tier 3/4 re-quote with the venue clock set to the block time and
-  report those as "exact only at block time" (1 of 126 routed txs, on the
-  20 s pool). Refresh the Clock together with the pool.
-- With a curve that reaches 100% at full fill (b, c, g, e, w8020 …) the last
-  atom(s) of the window cannot be sold for any output; the venue refuses them
-  (zero fillable) while the program accepts them and pays 0. Selling past the
-  100%-fee threshold of config d pays 0 as well; the venue reports the
-  threshold as the fillable amount.
-- The contract rejects a kink at or below the threshold and a kink of 100
-  (`InvalidSurgeFeeConfig`): "threshold 99.9% with kink 99", "kink 100" and
-  "threshold 50% with kink 50" are not deployable; the matrix uses the closest
-  legal shapes (e, e2, f, g_kink99).
-- `mean_value_theorem` fails on every pool with USDC → BONK (5 000 BONK atoms
-  per USDC atom): the ceil'd input-side fee staircase, see above (worst 6.0e-3
-  on the 80/20 pools, all at sizes ≤ ~2e5 USDC atoms). On the surge-active
-  configs a second residual appears beyond the input-atom slack — the
-  4-segment surge charge over-collects by an amount that varies with size:
-  1.05e-4 (b), 1.21e-4 (g_kink99), 2.83e-5 (w8020_b) and 1.71e-3 on g_kink1
-  (a kink at 1% makes the first segment's average rate the coarsest); zero on
-  every other configuration.
+- **`mean_value_theorem` (shared suite) fails on directions that pay many
+  output atoms per input atom.** The contract rounds the swap fee UP in input
+  atoms, so the exact output curve is a staircase with a flat step every
+  `1 / fee_rate` atoms. The shared test allows two output atoms of slack per
+  chord; where one input atom is worth more than that (for example WSOL into
+  a 6-decimal token at roughly a million atoms per atom) a short chord that
+  contains one fee step exceeds it, and no pointwise price can pass (a chord
+  with a step followed by one without forces `p(b) <= chord1 < chord2 <=
+  p(b)`). It passes on `BN4wp…` and `AL4yx…`, fails on `5dDez…` and
+  `CSgrE…`, and passes on zero-fee fixture pools of the same shapes; output
+  and price monotonicity hold everywhere. `examples/mvt_diag.rs` reports the
+  residual per direction.
+- **The surge zone is not routed** (see the routing policy). Routing it needs
+  a quote convention that accepts a segmented output charge.
+- **The shared harness cannot simulate pools whose mints require token-account
+  extensions** (it funds plain 165-byte accounts, which the program rejects
+  with `InvalidVault`). `tests/coffer_live_census.rs` covers those pools.
+- **Clock staleness.** The window arithmetic uses the Clock captured at
+  `update_state`. With no refresh between the quote and the landing block the
+  pool state is unchanged and only the window position differs: inside a
+  window the carry-over decays and the execution pays at least the quote;
+  across a rotation with the token's virtual balance below its previous
+  snapshot the new cap is smaller, and the execution can pay less than quoted
+  or revert with `MaxSelloffExceeded`. The port evaluated at the block time
+  reproduces the execution exactly, so the residual is purely the clock: keep
+  the Clock sysvar (already in `get_required_pubkeys_for_update`) refreshed
+  with the pool and enforce the route-level minimum output. The template's
+  `RpcClientCache` keeps positive entries forever, so reset it or use a fresh
+  cache before each refresh.
+- **User token accounts are outside a venue snapshot**: a frozen, memo-required
+  or CPI-guarded user account fails on-chain regardless of the quote.
+- An unseeded pool whose vaults do not exist yet fails `update_state` and
+  stays uninitialized until it is seeded.
+- A routed swap with the surge fee active needs more than the default
+  200 000 compute units (the four-segment charge costs four extra curve
+  evaluations); inside the routed domain the surge fee is zero, but budget
+  for it if the surge zone is ever routed.

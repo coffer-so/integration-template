@@ -49,8 +49,8 @@ pub const ROUTE_WEIGHT_ALL: u32 = 1_000_000_000;
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Venue {
     RaydiumAmm,
-    /// Coffer Coffer `swap`. The program needs the pool slot indices of
-    /// the two mints: direction is not implied by account order alone.
+    /// Coffer `swap`. The program needs the pool slot indices of the two
+    /// mints: direction is not implied by account order alone.
     Coffer {
         token_in_index: u8,
         token_out_index: u8,
