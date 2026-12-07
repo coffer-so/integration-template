@@ -1,16 +1,18 @@
-//! Off-chain port of the `coffer-pool` swap math (Coffer `contracts`, branch `main`).
+//! Off-chain port of the `coffer-pool` swap path (Coffer contracts, `v6.1-rc9`,
+//! the build live on mainnet).
 //!
 //! Layout:
 //! - `constants`, `math::*` — VERBATIM copies of the contract modules (only
-//!   `use` lines changed). `tests/coffer_source_parity.rs` diffs them against
-//!   the contract source (`COFFER_CONTRACT_SRC`, default path of the sibling
-//!   checkout) so any upstream change is caught.
-//! - `errors`, `state`, `prelude` — hand-written mirrors of the Anchor-only
-//!   pieces (`#[error_code]`, `#[account]`, the prelude) with the same names
-//!   and layouts.
-//! - `swap` — the quote path: the swap handler's fee helpers and its
-//!   guard / fee / curve / surge-fee segments, copied verbatim into a
-//!   function so an exact-in quote reproduces `swap::handler` byte for byte.
+//!   `use` lines and `crate::` paths changed). `tests/coffer_source_parity.rs`
+//!   diffs them against the contract source (`COFFER_CONTRACT_SRC`, default
+//!   the sibling checkout) so any upstream change is caught.
+//! - `errors` — generated mirror of the Anchor `#[error_code]` enum.
+//! - `state`, `prelude` — hand-written mirrors of the Anchor-only pieces (the
+//!   2304-byte pool account, the prelude) with the same names and layout.
+//! - `swap` — the quote path: `instructions/user/swap.rs::execute` with the
+//!   account plumbing, CPIs and events removed. The pinned-ELF fixture suite
+//!   proves it against the production program: exact payout and a
+//!   byte-identical post-swap pool account.
 
 pub mod constants;
 pub mod errors;

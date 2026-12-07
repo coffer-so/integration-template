@@ -1,41 +1,68 @@
-//! Coffer / Cube DEX venue (program
-//! `8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu`).
+//! Coffer venue (program `8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu`,
+//! contract release v6.1).
 //!
 //! A coffer pool is a 2..=10-token weighted AMM with virtual liquidity (Balancer
-//! V2 style), a ceil-rounded swap fee with a protocol cut, a per-token
-//! sliding-window sell-off cap and a surge fee that rises as that window
-//! fills. All of that math lives in [`crate::coffer`], a verbatim port of the
-//! contract; this module is the Titan glue: account loading, the trait
-//! implementation, the closed-form marginal price and the swap instruction.
+//! V2 style), a ceil-rounded swap fee split between the protocol, the pool
+//! creator and the LPs, a per-token sliding-window sell-off cap and a surge
+//! fee that rises as that window fills. All of that math lives in
+//! [`crate::coffer`], a port of the contract; this module is the Titan glue:
+//! account loading, the trait implementation, the closed-form marginal price
+//! and the swap instruction.
+//!
+//! Pools this venue refuses outright (see [`unsupported_pool`]):
+//! - a pool with a **native pool hook** (`hook_program` set at creation,
+//!   immutable). The hook is third-party code called around every swap that
+//!   can deny it or override the fee; no off-chain quote can reproduce it, and
+//!   the swap needs the hook's own account slice. Such a pool is rejected by
+//!   `from_account`, by `update_state`, by `quote` and by
+//!   `generate_swap_instruction`, and its creation is not reported by
+//!   [`parse_pool_creations`]. The protocol admin's `hook_disabled` switch
+//!   does not lift the refusal: it can be flipped back at any time;
+//! - an account that is not a v6.1 pool (2304 bytes): a pre-v6.1 pool cannot
+//!   be swapped until it is migrated.
 //!
 //! Quote semantics (see [`TradingVenue::quote`] for the contract):
-//! - pool/token switches and frozen SPL vaults prevent quoting;
+//! - a disabled pool, disabled swaps, a deactivated input token, a frozen
+//!   vault on either side, a mint whose live decimals differ from the pool's
+//!   pinned value, and a Token-2022 mint that cannot move through a plain
+//!   transfer right now (armed transfer hook, paused, see [`MintBlock`])
+//!   prevent quoting the affected directions;
 //! - `amount == 0` returns zero output and the spot price;
 //! - a swap the sell-off window would reject (`MaxSelloffExceeded`) is
 //!   reported as a partial fill: `not_enough_liquidity = true`, `amount` = the
-//!   largest supported gross input, `expected_output` = the output at that size;
-//! - a swap whose curve output exceeds the LP-owned balance
-//!   (`AmountOutExceedsBalance`) is likewise a partial fill, sized by a binary
-//!   search over the exact quote;
-//! - `ZeroFeeAmount` (unreachable on `main`: the fee rounds UP) and config /
-//!   arithmetic failures are errors.
+//!   largest supported input, `expected_output` = the output at that size;
+//! - a swap whose curve output exceeds the LP-owned balance is likewise a
+//!   partial fill, sized by a binary search over the exact quote;
 //! - the surge-fee domain is limited to the exact zero-fee prefix. The
-//!   contract's segmented output can decrease outside it, which is incompatible
-//!   with Titan's required positive marginal price. Such requests are partial
-//!   fills, even when the on-chain program would accept the full amount.
+//!   contract's segmented charge has no pointwise derivative, which is
+//!   incompatible with Titan's required marginal price. Such requests are
+//!   partial fills, even when the on-chain program would accept the full
+//!   amount.
+//!
+//! Token-2022 transfer fees: `quote` is the POOL's exchange function, in
+//! atoms reaching the input vault and atoms leaving the output vault. Mint
+//! transfer fees are reported through [`TokenInfo`] (`transfer_fee`,
+//! `maximum_fee`) and applied by the router, as the template requires ("do
+//! not duplicate transfer-fee handling in quote math"). The program itself
+//! takes the gross amount the user sends and nets both legs;
+//! [`CofferVenue::quote_onchain`] is that full pipeline, and the fixture suite
+//! proves `received == quote(sent - fee_in).expected_output - fee_out` against
+//! the production ELF.
 //!
 //! State freshness: nothing a quote reads survives `update_state`. The pool
-//! account (virtual/actual balances, weights, fee rates, kill switches, the
-//! sell-off caps and surge curves, the window accumulators and snapshot), the
-//! mints, vaults and Clock sysvar are re-read on every refresh and the per-direction
-//! curve parameters are rebuilt from them; the only thing fixed at creation is
-//! the token set, which the contract cannot change either. The pool's admin
-//! and range-manager roles may move virtual balances, weights, caps and curves
-//! at any time between two refreshes — see `directions_num` for why the
-//! declared directions do not depend on any of that.
+//! account (virtual/actual balances, weights, fee rates and owed buckets, kill
+//! switches, the sell-off caps and surge curves, the window accumulators and
+//! snapshot), the mints, vaults and Clock sysvar are re-read on every refresh
+//! and the per-direction curve parameters are rebuilt from them; the only
+//! thing fixed at creation is the token set, which the contract cannot change
+//! either. The pool's admin and range-manager roles may move virtual balances,
+//! weights, caps and curves at any time between two refreshes: see
+//! `directions_num` for why the declared directions do not depend on any of
+//! that.
 
 mod domain;
 pub mod instruction;
+pub mod mint;
 pub mod price;
 mod vault;
 
@@ -51,11 +78,12 @@ use crate::{
     coffer::{
         constants::MAX_TOKENS,
         errors::ErrorCode,
-        state::CofferPool,
-        swap::{SwapOutcome, quote_exact_in, selloff_headroom},
+        state::{CofferPool, PoolDecodeError},
+        swap::{EpochTransferFee, SwapEnv, SwapOutcome, quote_exact_in, selloff_headroom},
     },
     coffer_venue::{
-        instruction::{INITIALIZE_POOL_DISCRIMINATOR, SwapAccounts, swap_instruction},
+        instruction::{SwapAccounts, parse_initialize_pool, swap_instruction},
+        mint::MintBlock,
         price::CurveParams,
     },
     trading_venue::{
@@ -71,43 +99,40 @@ use crate::{
 pub const COFFER_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("8iQtGj9mcUfFUGaiCpPy89swC3s8YTC8FhVZWfgeZhwu");
 
-/// Fixed accounts of `initialize_pool` before the per-token mints:
-/// config, pool, bpt_mint, payer, token_program, associated_token_program,
-/// system_program. The mints follow as `remaining_accounts`.
-const INIT_POOL_FIXED_ACCOUNTS: usize = 7;
-const INIT_POOL_ACCOUNT_INDEX: usize = 1;
+/// Why this venue refuses a pool outright, if it does. The single policy
+/// gate shared by `from_account`, `update_state`, `quote` and
+/// `generate_swap_instruction`.
+pub fn unsupported_pool(pool: &CofferPool) -> Option<&'static str> {
+    if pool.has_hook() {
+        // Regardless of `hook_disabled`: the protocol admin can re-enable the
+        // hook between a quote and the swap.
+        return Some("coffer pool has a custom pool hook");
+    }
+    None
+}
 
 /// Detect every coffer pool created by a confirmed transaction.
 ///
-/// On `main`, `initialize_pool(normalized_weights, initial_virtual_balances,
-/// swap_fee_rate, pool_id, banned_extensions_override)` takes the token set
-/// purely from `remaining_accounts` (one mint per token, in slot order), so the
-/// mints are `accounts[7..]` and the new pool PDA is `accounts[1]`. The
-/// Borsh-encoded `normalized_weights` length is cross-checked against the
-/// number of trailing accounts when the data parses.
+/// `initialize_pool` takes the token set from `remaining_accounts` (one mint
+/// per token, in slot order) after its seven fixed accounts, followed by the
+/// hook account slice when the pool is created with a native hook. The
+/// arguments are decoded in full: a creation that names a hook is NOT
+/// reported (this venue does not support hooked pools), and one whose data
+/// does not parse or whose account list does not match its token count is
+/// dropped.
 pub fn parse_pool_creations(instructions: &[ParsedInstruction]) -> Vec<PoolCreation> {
     instructions
         .iter()
         .filter(|ix| ix.program_id == COFFER_PROGRAM_ID)
-        .filter(|ix| ix.data.len() >= 8 && ix.data[..8] == INITIALIZE_POOL_DISCRIMINATOR)
         .filter_map(|ix| {
-            let pool = *ix.accounts.get(INIT_POOL_ACCOUNT_INDEX)?;
-            let mints = ix.accounts.get(INIT_POOL_FIXED_ACCOUNTS..)?;
-            if mints.len() < 2 || mints.len() > MAX_TOKENS {
+            let creation = parse_initialize_pool(&ix.data, &ix.accounts)?;
+            if creation.has_hook {
                 return None;
-            }
-            // Defensive cross-check: `normalized_weights: Vec<u64>` is the
-            // first argument, so its length is the token count.
-            if ix.data.len() >= 12 {
-                let n = u32::from_le_bytes(ix.data[8..12].try_into().ok()?) as usize;
-                if n != mints.len() {
-                    return None;
-                }
             }
             Some(PoolCreation {
                 protocol: PoolProtocol::Coffer,
-                pool,
-                mints: mints.to_vec(),
+                pool: creation.pool,
+                mints: creation.mints,
             })
         })
         .collect()
@@ -145,10 +170,17 @@ pub struct CofferVenue {
     epoch: u64,
     /// One entry per active slot, in slot order (index == on-chain token index).
     token_info: Vec<TokenInfo>,
-    /// Mint decimals per slot.
+    /// Live mint decimals per slot (the program requires them to equal the
+    /// values pinned on the pool).
     decimals: [u8; MAX_TOKENS],
+    /// Token-2022 transfer fee of each mint in the refreshed epoch.
+    transfer_fees: [EpochTransferFee; MAX_TOKENS],
+    /// Mint-level condition that stops the token from moving, if any.
+    mint_block: [Option<MintBlock>; MAX_TOKENS],
     /// Refreshed SPL / Token-2022 vault state, independent of `is_active`.
     vault_frozen: [bool; MAX_TOKENS],
+    /// Refreshed vault balances (the payout is bounded by the vault).
+    vault_amount: [u64; MAX_TOKENS],
     /// `[in][out]` closed-form price parameters.
     directions: [[DirectionParams; MAX_TOKENS]; MAX_TOKENS],
     /// Accounts `update_state` needs: pool, every mint, every vault, Clock.
@@ -188,10 +220,91 @@ impl CofferVenue {
             .and_then(|i| u8::try_from(i).ok())
     }
 
-    /// Vault (ATA of the pool PDA) for slot `i`.
+    /// Vault (ATA of the pool PDA) for slot `i`, as the swap handler
+    /// resolves it.
     pub fn vault(&self, i: usize) -> Pubkey {
-        let cfg = &self.pool.tokens[i].config;
-        CofferPool::derive_vault(&self.pool_key, &cfg.mint, &cfg.token_program)
+        self.pool.vault_address(&self.pool_key, i)
+    }
+
+    /// The mint's Token-2022 transfer fee in the refreshed epoch.
+    pub fn transfer_fee(&self, i: usize) -> EpochTransferFee {
+        self.transfer_fees[i]
+    }
+
+    /// The mint-level condition blocking slot `i`, if any.
+    pub fn mint_block(&self, i: usize) -> Option<MintBlock> {
+        self.mint_block[i]
+    }
+
+    /// The full on-chain swap for `amount_in` atoms SENT by the user: the
+    /// program nets the input mint's transfer fee, runs the pool math, and
+    /// the output mint withholds its own fee from the payout
+    /// (`SwapOutcome::amount_out_received` is what the user's account gains).
+    /// No routing-domain restriction is applied: this is what the program
+    /// does, including inside the surge zone.
+    pub fn quote_onchain(
+        &self,
+        in_idx: u8,
+        out_idx: u8,
+        amount_in: u64,
+        minimum_amount_out: u64,
+    ) -> Result<SwapOutcome, ErrorCode> {
+        let mut env = self.env(in_idx, out_idx);
+        env.transfer_fee_in = self.transfer_fees[in_idx as usize % MAX_TOKENS];
+        env.transfer_fee_out = self.transfer_fees[out_idx as usize % MAX_TOKENS];
+        quote_exact_in(
+            &self.pool,
+            amount_in,
+            minimum_amount_out,
+            in_idx,
+            out_idx,
+            &env,
+        )
+    }
+
+    /// The swap inputs outside the pool account, for the pool's own exchange
+    /// function: no mint transfer fee (the router applies those).
+    fn env(&self, in_idx: u8, out_idx: u8) -> SwapEnv {
+        SwapEnv {
+            decimals_in: self.decimals[in_idx as usize % MAX_TOKENS],
+            decimals_out: self.decimals[out_idx as usize % MAX_TOKENS],
+            transfer_fee_in: EpochTransferFee::NONE,
+            transfer_fee_out: EpochTransferFee::NONE,
+            vault_out_amount: self.vault_amount[out_idx as usize % MAX_TOKENS],
+            now: self.now,
+        }
+    }
+
+    /// Why direction `in_idx -> out_idx` cannot trade at all right now, from
+    /// the state outside the pool math: pool policy, kill switches, frozen
+    /// vaults and blocked mints.
+    fn direction_block(&self, in_idx: u8, out_idx: u8) -> Option<TradingVenueError> {
+        if let Some(reason) = unsupported_pool(&self.pool) {
+            return Some(TradingVenueError::UnsupportedVenue(reason.into()));
+        }
+        if !self.pool.pool_enabled || !self.pool.swaps_enabled {
+            return Some(TradingVenueError::InactivePoolError(
+                self.pool_key,
+                PoolProtocol::Coffer,
+            ));
+        }
+        let (i, j) = (in_idx as usize, out_idx as usize);
+        if !self.pool.tokens[i].config.is_active {
+            return Some(TradingVenueError::AmmMethodError(ErrorInfo::StaticStr(
+                ErrorCode::TokenInactive.name(),
+            )));
+        }
+        if self.vault_frozen[i] || self.vault_frozen[j] {
+            return Some(TradingVenueError::AmmMethodError(ErrorInfo::StaticStr(
+                "AccountFrozen",
+            )));
+        }
+        if let Some(block) = self.mint_block[i].or(self.mint_block[j]) {
+            return Some(TradingVenueError::AmmMethodError(ErrorInfo::StaticStr(
+                block.name(),
+            )));
+        }
+        None
     }
 
     fn decode_pool(pubkey: &Pubkey, account: &Account) -> Result<CofferPool, TradingVenueError> {
@@ -200,8 +313,20 @@ impl CofferVenue {
                 "account is not owned by the Coffer program".into(),
             ));
         }
-        CofferPool::from_account_data(&account.data)
-            .map_err(|e| TradingVenueError::DeserializationFailed(format!("{pubkey}: {e}").into()))
+        let pool = CofferPool::from_account_data(&account.data).map_err(|e| match e {
+            // A pre-v6.1 pool that was never migrated: the program refuses
+            // every swap on it.
+            PoolDecodeError::WrongLength(CofferPool::LEN_V5) => {
+                TradingVenueError::UnsupportedVenue(
+                    "coffer pool is not migrated to the v6.1 layout".into(),
+                )
+            }
+            e => TradingVenueError::DeserializationFailed(format!("{pubkey}: {e}").into()),
+        })?;
+        if let Some(reason) = unsupported_pool(&pool) {
+            return Err(TradingVenueError::UnsupportedVenue(reason.into()));
+        }
+        Ok(pool)
     }
 
     /// Rebuild every per-direction parameter from the freshly decoded pool,
@@ -233,7 +358,7 @@ impl CofferVenue {
         }
         for i in 0..n.min(MAX_TOKENS) {
             let cfg = &self.pool.tokens[i].config;
-            if cfg.max_selloff_pct == 0 || cfg.variable_fee_slope_high_pct == 0 || !cfg.is_active {
+            if cfg.max_selloff_pct == 0 || cfg.variable_fee_slope_high_pct == 0 {
                 continue;
             }
             let Ok(in_idx) = u8::try_from(i) else {
@@ -249,7 +374,10 @@ impl CofferVenue {
                 let Ok(out_idx) = u8::try_from(j) else {
                     continue;
                 };
-                if i == j || self.directions[i][j].curve.is_none() {
+                if i == j
+                    || self.directions[i][j].curve.is_none()
+                    || self.direction_block(in_idx, out_idx).is_some()
+                {
                     continue;
                 }
                 self.directions[i][j].fill_limit =
@@ -286,11 +414,10 @@ impl CofferVenue {
         quote_exact_in(
             &self.pool,
             amount_in,
+            0,
             in_idx,
             out_idx,
-            self.decimals[in_idx as usize],
-            self.decimals[out_idx as usize],
-            self.now,
+            &self.env(in_idx, out_idx),
         )
     }
 
@@ -377,11 +504,8 @@ impl FromAccount for CofferVenue {
         let mut required_state_pubkeys = Vec::with_capacity(2 * pool.token_count as usize + 2);
         required_state_pubkeys.push(*pubkey);
         required_state_pubkeys.extend(pool.active_slots().iter().map(|s| s.config.mint));
-        required_state_pubkeys.extend(
-            pool.active_slots()
-                .iter()
-                .map(|s| CofferPool::derive_vault(pubkey, &s.config.mint, &s.config.token_program)),
-        );
+        required_state_pubkeys
+            .extend((0..pool.token_count as usize).map(|i| pool.vault_address(pubkey, i)));
         required_state_pubkeys.push(clock::ID);
         Ok(Self {
             pool_key: *pubkey,
@@ -390,7 +514,10 @@ impl FromAccount for CofferVenue {
             epoch: 0,
             token_info: Vec::new(),
             decimals: [0; MAX_TOKENS],
+            transfer_fees: [EpochTransferFee::NONE; MAX_TOKENS],
+            mint_block: [None; MAX_TOKENS],
             vault_frozen: [false; MAX_TOKENS],
+            vault_amount: [0; MAX_TOKENS],
             directions: [[DirectionParams::default(); MAX_TOKENS]; MAX_TOKENS],
             required_state_pubkeys,
             initialized: false,
@@ -409,7 +536,9 @@ impl TradingVenue for CofferVenue {
     }
 
     fn program_dependencies(&self) -> Vec<Pubkey> {
-        // The swap CPIs into whichever token program each side uses.
+        // The swap CPIs into whichever token program each side uses. (The
+        // memo program is only invoked for a destination that requires
+        // incoming memos, which needs it in the instruction tail.)
         vec![COFFER_PROGRAM_ID, spl_token::ID, spl_token_2022::ID]
     }
 
@@ -514,31 +643,39 @@ impl TradingVenue for CofferVenue {
 
         let mut token_info = Vec::with_capacity(pool.token_count as usize);
         let mut decimals = [0u8; MAX_TOKENS];
+        let mut transfer_fees = [EpochTransferFee::NONE; MAX_TOKENS];
+        let mut mint_block = [None; MAX_TOKENS];
         let mut vault_frozen = [false; MAX_TOKENS];
+        let mut vault_amount = [0u64; MAX_TOKENS];
         for (i, slot) in pool.active_slots().iter().enumerate() {
             let mint_key = slot.config.mint;
             let mint_account = accounts[1 + i]
                 .as_ref()
                 .ok_or(TradingVenueError::NoAccountFound(mint_key.into()))?;
-            if mint_account.owner != slot.config.token_program {
-                return Err(TradingVenueError::InvalidMint(mint_key.into()));
-            }
-            let info = TokenInfo::new(&mint_key, mint_account, clock.epoch)?;
-            decimals[i] = u8::try_from(info.decimals)
-                .map_err(|_| TradingVenueError::DataConversionError(mint_key.into()))?;
-            token_info.push(info);
+            let mint = mint::read(
+                &mint_key,
+                mint_account,
+                &slot.config.token_program,
+                clock.epoch,
+            )?;
+            decimals[i] = mint.decimals;
+            transfer_fees[i] = mint.transfer_fee;
+            mint_block[i] = mint.block;
+            token_info.push(TokenInfo::new(&mint_key, mint_account, clock.epoch)?);
             let vault_index = 1 + pool.token_count as usize + i;
             let vault_key = keys[vault_index];
             let account = accounts[vault_index]
                 .as_ref()
                 .ok_or(TradingVenueError::NoAccountFound(vault_key.into()))?;
-            vault_frozen[i] = vault::is_frozen(
+            let vault = vault::read(
                 &vault_key,
                 account,
                 &slot.config.token_program,
                 &mint_key,
                 &self.pool_key,
             )?;
+            vault_frozen[i] = vault.frozen;
+            vault_amount[i] = vault.amount;
         }
 
         let mut refreshed = self.clone();
@@ -547,7 +684,10 @@ impl TradingVenue for CofferVenue {
         refreshed.epoch = clock.epoch;
         refreshed.token_info = token_info;
         refreshed.decimals = decimals;
+        refreshed.transfer_fees = transfer_fees;
+        refreshed.mint_block = mint_block;
         refreshed.vault_frozen = vault_frozen;
+        refreshed.vault_amount = vault_amount;
         refreshed.rebuild_directions()?;
         refreshed.initialized = true;
         *self = refreshed;
@@ -573,22 +713,9 @@ impl TradingVenue for CofferVenue {
             return Err(TradingVenueError::InvalidMint(request.output_mint.into()));
         }
 
-        // The handler's pool-level guards, before anything else.
-        if !self.pool.pool_enabled || !self.pool.swaps_enabled {
-            return Err(TradingVenueError::InactivePoolError(
-                self.pool_key,
-                PoolProtocol::Coffer,
-            ));
-        }
-        if !self.pool.tokens[in_idx as usize].config.is_active {
-            return Err(TradingVenueError::AmmMethodError(ErrorInfo::StaticStr(
-                ErrorCode::TokenInactive.name(),
-            )));
-        }
-        if self.vault_frozen[in_idx as usize] || self.vault_frozen[out_idx as usize] {
-            return Err(TradingVenueError::AmmMethodError(ErrorInfo::StaticStr(
-                "AccountFrozen",
-            )));
+        // Pool policy, kill switches, frozen vaults and blocked mints.
+        if let Some(error) = self.direction_block(in_idx, out_idx) {
+            return Err(error);
         }
 
         if request.amount == 0 {
@@ -651,6 +778,12 @@ impl TradingVenue for CofferVenue {
         let out_idx = self
             .index_of(&request.output_mint)
             .ok_or(TradingVenueError::InvalidMint(request.output_mint.into()))?;
+        if in_idx == out_idx {
+            return Err(TradingVenueError::InvalidMint(request.output_mint.into()));
+        }
+        if let Some(reason) = unsupported_pool(&self.pool) {
+            return Err(TradingVenueError::UnsupportedVenue(reason.into()));
+        }
         let cfg_in = &self.pool.tokens[in_idx as usize].config;
         let cfg_out = &self.pool.tokens[out_idx as usize].config;
 

@@ -64,7 +64,7 @@ impl CurveParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coffer::math::CofferMath;
+    use crate::coffer::math::PoolMath;
 
     fn params() -> CurveParams {
         CurveParams::new(5_000_000_000_000, 8_000, 30_000_000_000_000, 2_000, 3_000)
@@ -85,15 +85,13 @@ mod tests {
             let h = (x / 1000).max(100_000);
             let f = |amt: u64| {
                 let fee = crate::coffer::swap::calculate_swap_fee(amt, 3_000).unwrap();
-                CofferMath::calc_out_given_in(
+                PoolMath::calc_out_given_in(
                     5_000_000_000_000,
                     8_000,
                     30_000_000_000_000,
                     2_000,
                     amt - fee,
                     u64::MAX,
-                    9,
-                    9,
                 )
                 .unwrap() as f64
             };

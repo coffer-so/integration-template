@@ -78,6 +78,3 @@ Desktop.ini
 
 # Local tooling
 .cache/
-/scripts/local-stand/ledger/
-/scripts/local-stand/validator.log
-/scripts/local-stand/logs/
